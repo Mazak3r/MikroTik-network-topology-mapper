@@ -1,0 +1,17 @@
+[
+  {
+    "host": "192.168.88.1",
+    "community": "public",
+    "connecting_iface": "bridge1"
+  },
+  {
+    "host": "192.168.88.2",
+    "community": "public",
+    "connecting_iface": "ether1"
+  },
+  {
+    "host": "192.168.88.3",
+    "community": "public",
+    "connecting_iface": "ether1"
+  }
+]
