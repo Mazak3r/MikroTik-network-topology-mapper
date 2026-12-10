@@ -1,0 +1,76 @@
+import os
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+
+from api.models import RouterIn, RouterOut, LinkOut, TopologyOut
+from api.service import service
+
+
+app = FastAPI(title="NetMap API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[s.strip() for s in
+                   os.getenv("NETMAP_CORS_ORIGINS", "*").split(",")
+                   if s.strip()],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+def startup():
+    service.bootstrap()
+    service.start_poller(interval=5)
+
+
+@app.on_event("shutdown")
+def shutdown():
+    service.stop_poller()
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True}
+
+
+@app.get("/api/routers", response_model=list[RouterOut])
+def list_routers():
+    return service.list_routers()
+
+
+@app.post("/api/routers", response_model=RouterOut)
+def add_router(body: RouterIn):
+    try:
+        node = service.add(body.host, body.community, body.connecting_iface)
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    if not node:
+        raise HTTPException(400,
+            "Could not add router (unreachable or duplicate)")
+    return node
+
+
+@app.delete("/api/routers/{host}")
+def remove_router(host: str):
+    service.remove(host)
+    return {"ok": True}
+
+
+@app.get("/api/links", response_model=list[LinkOut])
+def list_links():
+    return service.cached_links()
+
+
+@app.get("/api/topology", response_model=TopologyOut)
+def topology():
+    return service.topology()
+
+
+@app.get("/api/routers/{host}/routes")
+def router_routes(host: str):
+    data = service.routes_of(host)
+    if data is None:
+        raise HTTPException(404, f"Router {host} not in map")
+    return data

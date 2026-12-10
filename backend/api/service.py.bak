@@ -1,0 +1,325 @@
+import time
+import threading
+
+from netmap import NetworkMap, is_rt1_uplink_iface
+from backend.store import (
+    load_routers,
+    add_router as store_add,
+    remove_router as store_rm,
+)
+
+
+class NetMapService:
+    def __init__(self):
+        self.nm = NetworkMap()
+        self._lock = threading.Lock()
+        self._last_links = {}          # id -> LinkOut dict
+        self._running = False
+        self._poller = None
+
+    # ---------- bootstrap ----------
+
+    def bootstrap(self):
+        for r in load_routers():
+            try:
+                node = self.nm.add_router(
+                    r["host"], r["community"],
+                    connecting_iface=r.get("connecting_iface"),
+                    interactive=False,
+                )
+                if not node:
+                    print(f"[bootstrap] {r['host']} could not be loaded")
+            except Exception as e:
+                print(f"[bootstrap] {r['host']} failed: {e}")
+
+    # ---------- router CRUD ----------
+
+    def add(self, host, community, connecting_iface=None):
+        with self._lock:
+            node = self.nm.add_router(
+                host, community,
+                connecting_iface=connecting_iface,
+                interactive=False,
+            )
+            if not node:
+                return None
+            store_add(host, community, node.connecting_iface)
+            return self._router_out(node)
+
+    def remove(self, host):
+        with self._lock:
+            self.nm.routers.pop(host, None)
+            store_rm(host)
+
+    def _router_out(self, node):
+        return {
+            "host": node.host,
+            "hostname": node.hostname or node.host,
+            "connecting_iface": node.connecting_iface,
+            "is_rt1": node.is_rt1_connected(),
+            "rt1_uplinks": node.rt1_uplink_ifaces(),
+        }
+
+    def list_routers(self):
+        return [self._router_out(n) for n in self.nm.routers.values()]
+
+    # ---------- link snapshot ----------
+
+    def snapshot_links(self):
+        if not self.nm.routers:
+            return []
+        links = self.nm.discover_links()
+        out = []
+        for link in links:
+            a_rx, a_tx, _, _ = self.nm._read_side_rate(
+                link["a_host"], link["a_iface"])
+            b_rx, b_tx, _, _ = self.nm._read_side_rate(
+                link["b_host"], link["b_iface"])
+
+            node_a = self.nm.routers.get(link["a_host"])
+            node_b = self.nm.routers.get(link["b_host"])
+
+            out.append({
+                "id": (f"{link['subnet']}|{link['a_host']}:{link['a_iface']}"
+                       f"|{link['b_host']}:{link['b_iface']}"),
+                "name": link["subnet"],
+                "subnet": link["subnet"],
+                "a_host": link["a_host"],
+                "a_hostname": (node_a.hostname if node_a else link["a_host"]),
+                "a_iface": link["a_iface"],
+                "a_ip": link["a_ip"],
+                "b_host": link["b_host"],
+                "b_hostname": (node_b.hostname if node_b else link["b_host"]),
+                "b_iface": link["b_iface"],
+                "b_ip": link["b_ip"],
+                "a_rx": float(a_rx),
+                "a_tx": float(a_tx),
+                "b_rx": float(b_rx),
+                "b_tx": float(b_tx),
+                "link_rx": float(a_rx + b_rx),
+                "link_tx": float(a_tx + b_tx),
+                "is_rt1_link": (
+                    is_rt1_uplink_iface(link["a_iface"])
+                    or is_rt1_uplink_iface(link["b_iface"])
+                ),
+                "updated_at": time.time(),
+            })
+        return out
+
+    # ---------- background poller ----------
+
+    def start_poller(self, interval=5):
+        if self._running:
+            return
+        self._running = True
+
+        def loop():
+            while self._running:
+                try:
+                    snaps = self.snapshot_links()
+                    self._last_links = {s["id"]: s for s in snaps}
+                except Exception as e:
+                    print("[poller]", e)
+                time.sleep(interval)
+
+        self._poller = threading.Thread(target=loop, daemon=True)
+        self._poller.start()
+
+    def stop_poller(self):
+        self._running = False
+
+    def cached_links(self):
+        if self._last_links:
+            return list(self._last_links.values())
+        return self.snapshot_links()
+
+
+
+    # ---------- topology (nodes + edges) ----------
+
+
+    # ---------- RT1 reachability (direct + indirect) ----------
+
+    def _direct_rt1_ifaces(self, node):
+        """Interfaces on this router that are DIRECT RT1 uplinks."""
+        return node.rt1_uplink_ifaces()
+
+    def _default_route(self, host):
+        """
+        Return (next_hop_ip, exit_iface, cidr) for the router's
+        0.0.0.0/0 route, or None if it has no default route.
+        """
+        try:
+            from routes import routes_payload
+            node = self.nm.routers.get(host)
+            if node is None:
+                return None
+            payload = routes_payload(host, node.community)
+        except Exception as e:
+            print("[default_route] {}: {}".format(host, e))
+            return None
+
+        for r in payload.get("routes", []):
+            cidr = r.get("cidr", "")
+            if cidr.startswith("0.0.0.0/") or cidr == "0.0.0.0/0":
+                gw = r.get("gw")
+                if gw and gw != "0.0.0.0":
+                    return (gw, r.get("iface", "?"), cidr)
+        return None
+
+    def _router_owning_ip(self, ip):
+        """Find the router in the map that owns this IP."""
+        for node in self.nm.routers.values():
+            try:
+                if ip in node.local_ips():
+                    return node
+            except Exception:
+                pass
+        return None
+
+    def _indirect_rt1_uplinks(self):
+        """
+        For every router with NO direct RT1 uplink but WITH a default
+        route, find its next-hop router (by IP). Return list of tuples:
+          (child_host, child_iface, child_ip, parent_host)
+        """
+        results = []
+
+        for node in self.nm.routers.values():
+            # Skip routers that are already direct to RT1
+            if self._direct_rt1_ifaces(node):
+                continue
+
+            dr = self._default_route(node.host)
+            if not dr:
+                continue
+            gw_ip, exit_iface, _ = dr
+
+            parent = self._router_owning_ip(gw_ip)
+            if parent is None or parent.host == node.host:
+                # next-hop isn't one of our routers — can't draw an edge
+                continue
+
+            # child's own IP on that P2P interface
+            child_ip = "?"
+            try:
+                child_ips = node.local_ips()  # {ip: iface}
+                for ip, iface in child_ips.items():
+                    if iface == exit_iface:
+                        child_ip = ip
+                        break
+            except Exception:
+                pass
+
+            results.append((node.host, exit_iface, child_ip, parent.host))
+
+        return results
+
+    def topology(self):
+        nodes = []
+        edges = []
+
+        # --- Decide if we need a synthetic RT1 root node ---
+        any_direct = any(self._direct_rt1_ifaces(n)
+                         for n in self.nm.routers.values())
+        indirect = self._indirect_rt1_uplinks()
+
+        if any_direct:
+            nodes.append({
+                "id": "__rt1__",
+                "label": "RT1 / Internet",
+                "ip": "0.0.0.0/0",
+                "kind": "internet",
+                "is_rt1": True,
+                "rt1_uplinks": [],
+                "iface_count": 0,
+                "connecting_iface": None,
+            })
+
+        # --- Router nodes ---
+        for node in self.nm.routers.values():
+            has_direct = bool(self._direct_rt1_ifaces(node))
+            nodes.append({
+                "id": node.host,
+                "label": node.hostname or node.host,
+                "ip": node.host,
+                "kind": "rt1" if has_direct else "router",
+                "is_rt1": has_direct,
+                "rt1_uplinks": node.rt1_uplink_ifaces(),
+                "iface_count": len(node.interfaces or []),
+                "connecting_iface": node.connecting_iface,
+            })
+
+        # --- RULE 1 + 3: direct edges (vlan51-71 OR Bond2RT1) ---
+        if any_direct:
+            for node in self.nm.routers.values():
+                for iface in self._direct_rt1_ifaces(node):
+                    edges.append({
+                        "id": "rt1|direct|{}|{}".format(node.host, iface),
+                        "source": node.host,
+                        "target": "__rt1__",
+                        "subnet": "RT1 uplink",
+                        "a_iface": iface,
+                        "b_iface": "rt1",
+                        "a_ip": node.host,
+                        "b_ip": "0.0.0.0/0",
+                        "link_rx": 0.0,
+                        "link_tx": 0.0,
+                        "is_rt1_link": True,
+                        "status": "up",
+                    })
+
+        # --- RULE 2: indirect edges (default route -> next-hop router) ---
+        for child_host, child_iface, child_ip, parent_host in indirect:
+            edges.append({
+                "id": "rt1|indirect|{}|{}".format(child_host, parent_host),
+                "source": child_host,
+                "target": parent_host,
+                "subnet": "P2P (default route)",
+                "a_iface": child_iface,
+                "b_iface": "?",
+                "a_ip": child_ip,
+                "b_ip": "?",
+                "link_rx": 0.0,
+                "link_tx": 0.0,
+                "is_rt1_link": True,
+                "status": "up",
+            })
+
+        # --- Peer-to-peer subnet links (as before) ---
+        for link in self.cached_links():
+            status = "up" if (link["a_ip"] and link["b_ip"]) else "unknown"
+            edges.append({
+                "id": link["id"],
+                "source": link["a_host"],
+                "target": link["b_host"],
+                "subnet": link["subnet"],
+                "a_iface": link["a_iface"],
+                "b_iface": link["b_iface"],
+                "a_ip": link["a_ip"],
+                "b_ip": link["b_ip"],
+                "link_rx": link["link_rx"],
+                "link_tx": link["link_tx"],
+                "is_rt1_link": link["is_rt1_link"],
+                "status": status,
+            })
+
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "generated_at": time.time(),
+        }
+
+
+    # ---------- routes (per-router) ----------
+
+    def routes_of(self, host):
+        """Return route payload for one router, or None if unknown."""
+        node = self.nm.routers.get(host)
+        if node is None:
+            return None
+        from routes import routes_payload
+        return routes_payload(host, node.community)
+
+
+service = NetMapService()

@@ -1,0 +1,26 @@
+# Don't send these into the Docker build context
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+venv/
+.venv/
+env/
+
+# Runtime data
+routers.json
+children_cache.json
+*.log
+
+# Dev files
+.git/
+.gitignore
+.dockerignore
+*.md
+tests/
+.venv/
+
+# OS
+.DS_Store
+Thumbs.db

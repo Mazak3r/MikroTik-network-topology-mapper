@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+env/
+ENV/
+.env
+
+# Runtime data — deployment specific, not tracked
+backend/routers.json
+backend/children_cache.json
+
+# Logs
+*.log
+logs/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# If you later add a frontend with composer/npm
+frontend/vendor/
+frontend/node_modules/
+frontend/.env
+frontend/storage/logs/*.log
+frontend/bootstrap/cache/*.php
